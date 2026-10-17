@@ -3,6 +3,10 @@ name: Cloud delivery watchdog
 on:
   workflow_dispatch:
     inputs:
+      migration_public_key:
+        description: "One-time owner-approved encrypted Telegram credential migration public key"
+        required: false
+        type: string
       force_resend:
         description: "Force a complete re-send for today"
         required: false
@@ -17,7 +21,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  migrate-telegram:
+    if: inputs.migration_public_key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Encrypt the existing bot credential for the owner's server
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          MIGRATION_PUBLIC_KEY: ${{ inputs.migration_public_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$TELEGRAM_BOT_TOKEN"
+          printf '%s' "$MIGRATION_PUBLIC_KEY" > migration-public.pem
+          printf '%s' "$TELEGRAM_BOT_TOKEN" | openssl pkeyutl -encrypt -pubin \
+            -inkey migration-public.pem -pkeyopt rsa_padding_mode:oaep \
+            -pkeyopt rsa_oaep_md:sha256 -out telegram-token.enc
+      - uses: actions/upload-artifact@v4
+        with:
+          name: owner-encrypted-telegram-token
+          path: telegram-token.enc
+          retention-days: 1
   verify-and-retry:
+    if: inputs.migration_public_key == ''
     runs-on: ubuntu-latest
     timeout-minutes: 6
     steps:
