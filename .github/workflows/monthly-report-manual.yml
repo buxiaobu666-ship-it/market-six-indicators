@@ -1,0 +1,63 @@
+name: Monthly report manual recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      month:
+        description: "Completed calendar month (YYYY-MM)"
+        required: true
+        type: string
+      operation:
+        description: "Preview only or deliver once using existing deduplication"
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - send
+
+permissions:
+  contents: read
+
+concurrency:
+  group: monthly-report-manual-recovery
+  cancel-in-progress: false
+
+jobs:
+  recover-monthly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Preview or send the requested monthly report
+        env:
+          REPORT_RUN_KEY: ${{ secrets.CLOUDFLARE_REPORT_RUN_KEY }}
+          MONTH: ${{ inputs.month }}
+          OPERATION: ${{ inputs.operation }}
+        run: |
+          test -n "$REPORT_RUN_KEY"
+          [[ "$MONTH" =~ ^[0-9]{4}-(0[1-9]|1[0-2])$ ]]
+          report_url="https://market-six-daily-report.market-six-cloudflare-probe.workers.dev/monthly?month=${MONTH}&notify_failure=0"
+          case "$OPERATION" in
+            preview) report_url="${report_url}&preview=1" ;;
+            send) ;;
+            *) exit 2 ;;
+          esac
+          # No automatic HTTP retry: after ambiguous send failure, inspect the KV receipt first.
+          http_code=$(curl --silent --show-error \
+            --connect-timeout 15 --max-time 120 \
+            --output response.json --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: Bearer $REPORT_RUN_KEY" \
+            "$report_url")
+          if [ "$http_code" != "200" ] || ! jq -e '.ok == true' response.json >/dev/null; then
+            echo "Monthly operation failed (HTTP=$http_code); do not blindly retry a send." >&2
+            jq '{ok,error}' response.json >&2
+            exit 1
+          fi
+          if [ "$OPERATION" = "preview" ]; then
+            jq -e '.preview == true and .telegramSent == false and .kvWritten == false' response.json >/dev/null
+            jq '{ok,month,preview,telegramSent,kvWritten,completeDays:.period.completeDays,totalDays:.period.totalDays,firstRecordDay:.period.firstRecordDay,lastRecordDay:.period.lastRecordDay}' response.json
+            jq -r '.report' response.json
+          else
+            jq '{ok,month,duplicate,messageId,attempt}' response.json
+          fi
